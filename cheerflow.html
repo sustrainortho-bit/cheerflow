@@ -824,13 +824,128 @@
   function scheduleLocalSave(){
     if(!state.hasProject) return;
     if(scheduleLocalSave._t) clearTimeout(scheduleLocalSave._t);
-    scheduleLocalSave._t = setTimeout(function(){
-      try{
-        localStorage.setItem(LS_KEY, JSON.stringify(state));
-        localStorage.setItem(LAST_CLOUD_KEY, cloudProjectId || '');
-      }catch(e){}
-    }, 600);
+    scheduleLocalSave._t = setTimeout(saveLocalNow, 400);
   }
+  var localSavedSeq = 0;   /* どの編集(dirtySeq)までを端末に保存できたか */
+  var localSaveWarn = '';  /* '' / 'audio'(音声以外は保存できた) / 'failed'(保存できなかった) */
+  function stateWithoutAudio(){
+    var copy = Object.assign({}, state);
+    copy.audio = Object.assign({}, state.audio, { dataUrl:'' });
+    return copy;
+  }
+  function saveLocalNow(){
+    clearTimeout(scheduleLocalSave._t);
+    if(!state.hasProject) return false;
+    var seq = dirtySeq, warn = '';
+    try{
+      localStorage.setItem(LS_KEY, JSON.stringify(state));
+    }catch(e){
+      /* 音声ファイルが大きいと端末の保存容量(約5MB)を超える。隊形だけでも残す */
+      try{ localStorage.setItem(LS_KEY, JSON.stringify(stateWithoutAudio())); warn = 'audio'; }
+      catch(e2){ warn = 'failed'; }
+    }
+    if(warn!=='failed'){ try{ localStorage.setItem(LAST_CLOUD_KEY, cloudProjectId || ''); }catch(e3){} }
+    if(!writeDraft()) warn = 'failed';
+    if(warn!=='failed') localSavedSeq = seq;
+    /* クラウドのプロジェクトの音声はクラウド側にあるので、音声だけ入らなかった場合は知らせない */
+    if(hasArtifactApi || (warn==='audio' && cloudProjectId)) warn = '';
+    if(warn!==localSaveWarn){
+      localSaveWarn = warn;
+      if(warn==='audio') showToast('音声ファイルが大きいため、この端末には音声以外だけを保存しました。');
+      if(warn==='failed') showToast('この端末に編集内容を保存できませんでした。空き容量を確認してください。');
+    }
+    refreshSaveStatus();
+    return warn!=='failed';
+  }
+
+  /* ---------- まだクラウドに届いていない編集の下書き ----------
+     iPadでは別のアプリ（メールなど）へ移った間に画面が破棄され、戻ったときに再読み込みされることがある。
+     クラウドのプロジェクトは再読み込みするとクラウド版を表示するため、同期前の編集はここに残しておき、
+     次に開いたときに続きから復元できるようにする。同期できたら消す。 */
+  var DRAFT_PREFIX = 'cheerflow_draft_';
+  function writeDraft(){
+    if(!cloudProjectId || !cloudMeta || !ui.dirty || ui.isReadOnly || ui.draftPrompt) return true;
+    try{
+      localStorage.setItem(DRAFT_PREFIX+cloudProjectId, JSON.stringify({
+        state: stateWithoutAudio(), hadAudio: !!state.audio.dataUrl, baseRev: cloudBaseRev, baseAt: tsKey(cloudBaseAt),
+        uid: currentUser ? currentUser.uid : '', at: Date.now()
+      }));
+      return true;
+    }catch(e){ return false; }
+  }
+  function readDraft(id){
+    try{
+      var d = JSON.parse(localStorage.getItem(DRAFT_PREFIX+id) || 'null');
+      return d && d.state && d.state.scenes ? d : null;
+    }catch(e){ return null; }
+  }
+  function removeDraft(id){ try{ localStorage.removeItem(DRAFT_PREFIX+id); }catch(e){} }
+  function draftKeys(){
+    var keys = [];
+    try{ for(var i=0;i<localStorage.length;i++){ var k = localStorage.key(i); if(k.indexOf(DRAFT_PREFIX)===0) keys.push(k); } }catch(e){}
+    return keys;
+  }
+  function tsKey(ts){ return ts && ts.seconds!=null ? ts.seconds+'.'+ts.nanoseconds : ''; }
+  /* 表示中シーンなど人ごとに違うものと音声を除いて、構成の中身が同じか（Firestoreはキーの順番が変わるので揃えて比べる） */
+  function contentKey(st){
+    var sorted = function(v){
+      if(Array.isArray(v)) return v.map(sorted);
+      if(!v || typeof v!=='object') return v;
+      var o = {};
+      Object.keys(v).sort().forEach(function(k){ o[k] = sorted(v[k]); });
+      return o;
+    };
+    return JSON.stringify(sorted(Object.assign({}, st, {
+      currentSceneId:'', updatedAt:null, audio: Object.assign({}, st.audio, { dataUrl:'' })
+    })));
+  }
+  /* クラウド版を表示した直後に呼ぶ。同期前の編集が残っていれば、どちらを使うか本人に選んでもらう */
+  function checkDraft(){
+    ui.draftPrompt = null;
+    var d = readDraft(cloudProjectId);
+    if(!d || !canAutoSave()) return;
+    if(isSharedProject() && d.uid!==currentUser.uid) return;
+    if(contentKey(d.state)===contentKey(state)){ removeDraft(cloudProjectId); return; }
+    ui.draftPrompt = { draft:d, newer: isSharedProject() ? d.baseRev!==cloudBaseRev : d.baseAt!==tsKey(cloudBaseAt) };
+  }
+  function resolveDraft(restore){
+    var p = ui.draftPrompt;
+    if(!p) return;
+    if(!restore && !confirm('この端末に残っている編集の続きは消えます。よろしいですか？')) return;
+    ui.draftPrompt = null;
+    if(!restore){ removeDraft(cloudProjectId); render(); return; }
+    pushHistory(); /* 「元に戻す」でクラウド版に戻せるようにしておく */
+    var st = p.draft.state;
+    if(p.draft.hadAudio) st.audio.dataUrl = state.audio.dataUrl;
+    applyLoadedState(st);
+    ui.selectedIds = [];
+    markDirty(); render();
+    flushEdits();
+    showToast('編集の続きを復元しました');
+  }
+  /* 手元の編集を、端末とクラウドへ今すぐ保存する（別アプリへの切り替え・書き出しの直前に呼ぶ） */
+  function flushEdits(){
+    if(!ui.dirty) return;
+    saveLocalNow();
+    cloudSaveNow();
+  }
+  /* 同期が終わるまで（最長msミリ秒）待つ */
+  function settleEdits(ms){
+    flushEdits();
+    return new Promise(function(resolve){
+      var until = Date.now() + ms;
+      (function wait(){
+        if(!ui.dirty || !canAutoSave() || ui.syncConflict || ui.saveStatus==='toolarge' || Date.now()>until) resolve();
+        else setTimeout(wait, 100);
+      })();
+    });
+  }
+  document.addEventListener('visibilitychange', function(){
+    if(document.visibilityState==='hidden') flushEdits();
+    else if(ui.dirty) cloudSaveNow();
+  });
+  window.addEventListener('pagehide', flushEdits);
+  window.addEventListener('pageshow', function(e){ if(e.persisted) startPresence(); });
 
   /* ================= アカウント・クラウド共同編集 ================= */
   /* projects/{id} の共有・権限まわりのフィールド（state本体以外）:
@@ -850,9 +965,11 @@
   function whenAuthReady(fn){ if(authResolved) fn(); else authReadyCallbacks.push(fn); }
   var cloudMeta = null;   /* 開いているクラウドプロジェクトの共有・権限情報 */
   var cloudBaseRev = 0;   /* 手元のstateがどのrevのクラウド版を元にしているか */
+  var cloudBaseAt = null; /* 同上（revを持たない旧方式用。クラウド版のupdatedAt） */
+  var myLegacyAts = [];   /* 旧方式で自分が保存した(しようとした)updatedAt。自分の保存を他の人の変更と取り違えないため */
   var dirtySeq = 0;       /* 編集のたびに増える。保存中に次の編集が入ったかの判定用 */
   var cloudUnsub = null, presenceUnsub = null, presenceTimer = null;
-  var cloudSaveTimer = null, cloudSaving = false;
+  var cloudSaveTimer = null, cloudSaving = false, cloudSaveToken = 0;
   var ROLE_LABELS = { owner:'オーナー', editor:'編集者', viewer:'閲覧者' };
   var LINK_ROLE_LABELS = {
     none:   '招待した人のみ',
@@ -890,6 +1007,10 @@
     return isSharedProject() && !!myEmailLower() && (cloudMeta.inviteEmails||[]).indexOf(myEmailLower())>=0;
   }
   function canEditCloud(){ var r = cloudRole(); return r==='owner' || r==='editor'; }
+  /* 編集を自動でクラウドへ保存できる状態か（アカウントのプロジェクト・旧方式の共有リンク） */
+  function canAutoSave(){
+    return !!cfDb && !ui.isReadOnly && (isSharedProject() ? canEditCloud() : cloudRole()==='legacy');
+  }
   function applyCloudAccess(){ if(isSharedProject()) ui.isReadOnly = !canEditCloud(); }
   function shareUrl(){ return location.origin + location.pathname + '?p=' + cloudProjectId; }
 
@@ -929,7 +1050,7 @@
     var el = document.querySelector('.save-status');
     if(!el) return;
     el.textContent = saveStatusText();
-    el.classList.toggle('err', ui.saveStatus==='error');
+    el.classList.toggle('err', saveStatusIsError());
   }
 
   /* ---------- ログイン ---------- */
@@ -963,15 +1084,18 @@
   }
   function signOutUser(){
     if(!cfAuth) return;
-    if(ui.dirty && isSharedProject() && canEditCloud() && !confirm('まだ同期されていない変更があります。ログアウトしますか？')) return;
+    if(((ui.dirty && isSharedProject() && canEditCloud()) || draftKeys().length) &&
+      !confirm('まだ同期されていない変更があります。ログアウトすると、その変更は失われます。ログアウトしますか？')) return;
     stopPresence(true);
     cfAuth.signOut().then(function(){
       /* 共用のタブレットで次の人がメンバー限定のプロジェクトを端末の保存データから開けないよう、
          クラウドのプロジェクトの端末コピーは消す（この端末だけのプロジェクトは残す） */
       if(cloudProjectId || lastCloudIdStored()){
         clearTimeout(scheduleLocalSave._t);
+        ui.dirty = false;
         try{ localStorage.removeItem(LS_KEY); localStorage.removeItem(LAST_CLOUD_KEY); }catch(e){}
       }
+      draftKeys().forEach(function(k){ try{ localStorage.removeItem(k); }catch(e){} });
       try{ history.replaceState(null, '', location.pathname); }catch(e){}
       location.reload();
     });
@@ -1080,10 +1204,12 @@
     if(!payload){ ui.saveStatus='toolarge'; render(); return; }
     var ref = cfDb.collection('projects').doc();
     var data = newOwnedDocData(payload);
+    var seq = dirtySeq;
     ui.saveStatus='saving'; render();
     ref.set(data).then(function(){
       adoptCloudProject(ref.id, data);
-      ui.dirty=false; ui.saveStatus='saved'; ui.cloudLists=null;
+      ui.saveStatus='saved'; ui.cloudLists=null;
+      if(dirtySeq===seq) ui.dirty=false; else scheduleCloudSave();
       render();
       showToast('アカウントに保存しました。「共有」からメンバーを招待できます。');
     }).catch(function(){ ui.saveStatus='error'; render(); });
@@ -1097,10 +1223,11 @@
     if(!payload){ ui.saveStatus='toolarge'; render(); return; }
     var data = newOwnedDocData(payload);
     data.linkRole = 'editor';
-    var id = cloudProjectId;
+    var id = cloudProjectId, seq = dirtySeq;
     cfDb.collection('projects').doc(id).set(data).then(function(){
       adoptCloudProject(id, data);
-      ui.dirty=false; ui.saveStatus='saved'; ui.cloudLists=null;
+      ui.saveStatus='saved'; ui.cloudLists=null;
+      if(dirtySeq===seq){ ui.dirty=false; removeDraft(id); } else scheduleCloudSave();
       render();
       showToast('アカウントに追加しました。');
     }).catch(function(err){ alert('アカウントに追加できませんでした（'+((err && err.code) || 'エラー')+'）'); });
@@ -1121,17 +1248,21 @@
         return;
       }
       var data = doc.data();
-      if(isInitial || !ui.dirty){
-        applyLoadedState(data.state);
-        ui.undoStack=[]; ui.redoStack=[]; ui.dirty=false;
-      }
       cloudMeta = metaFrom(data);
-      cloudBaseRev = data.rev || 0;
+      applyCloudAccess();
+      /* 手元に未同期の編集があるときは手元を優先し、baseRevも据え置く（他の人の変更があれば同時編集の確認になる） */
+      if(isInitial || !ui.dirty || !canAutoSave()){
+        applyLoadedState(data.state);
+        cloudBaseRev = data.rev || 0;
+        cloudBaseAt = data.updatedAt || null;
+        ui.undoStack=[]; ui.redoStack=[]; ui.dirty=false; ui.saveStatus='idle';
+        checkDraft();
+      }
       ui.cloudError = null;
       ui.screen = 'editor';
       if(cloudMeta.legacy) upsertProjectListEntry(id, state.title);
-      applyCloudAccess();
       render();
+      if(ui.dirty) scheduleCloudSave();
       if(!isSharedProject()) return;
       /* 「リンクで編集可」のプロジェクトをログインして開いたら、編集者として自動で参加する
          （自分のプロジェクト一覧に出て、在席表示や共同編集の対象になる） */
@@ -1233,17 +1364,20 @@
     cloudBaseRev = rev;
     ui.undoStack = []; ui.redoStack = [];
     ui.dirty = false; ui.syncConflict = null;
+    if(!ui.draftPrompt) removeDraft(cloudProjectId);
   }
   function resolveSyncConflict(useRemote){
     var c = ui.syncConflict;
     if(!c) return;
     if(useRemote){
       applyRemoteState(c.state, c.rev);
+      cloudBaseAt = c.at || null;
       render();
       showToast('最新の内容を読み込みました');
     } else {
       ui.syncConflict = null;
       cloudBaseRev = c.rev;
+      cloudBaseAt = c.at || null;
       render();
       cloudSaveNow();
     }
@@ -1251,24 +1385,49 @@
 
   /* ---------- 共同編集：自分の変更を自動で保存する ---------- */
   function scheduleCloudSave(){
-    if(!cfDb || !isSharedProject() || !canEditCloud()) return;
+    if(!canAutoSave()) return;
     if(cloudSaveTimer) clearTimeout(cloudSaveTimer);
     cloudSaveTimer = setTimeout(cloudSaveNow, 1500);
   }
   function cloudSaveNow(){
     if(cloudSaveTimer){ clearTimeout(cloudSaveTimer); cloudSaveTimer=null; }
-    if(!cfDb || !isSharedProject() || !canEditCloud() || ui.syncConflict || !ui.dirty) return;
+    if(!canAutoSave() || ui.syncConflict || !ui.dirty) return;
     if(cloudSaving){ cloudSaveTimer = setTimeout(cloudSaveNow, 800); return; }
+    var legacy = cloudRole()==='legacy';
+    if(legacy) state.updatedAt = new Date().toISOString();
     var payload = cloudPayloadOrNull();
     if(!payload){ ui.saveStatus='toolarge'; refreshSaveStatus(); return; }
-    var seq = dirtySeq, base = cloudBaseRev, id = cloudProjectId;
+    var seq = dirtySeq, base = cloudBaseRev, baseAt = cloudBaseAt, id = cloudProjectId;
     var ref = cfDb.collection('projects').doc(id);
-    var remote = null;
+    var at = firebase.firestore.Timestamp.now();
+    var remote = null, claimed = false;
+    var token = ++cloudSaveToken;
+    if(legacy) myLegacyAts.push(tsKey(at));
     cloudSaving = true; ui.saveStatus='saving'; refreshSaveStatus();
-    /* 保存直前にrevを確かめ、他の人の保存を上書きしないようにする（楽観的ロック） */
+    var retry = function(ms){
+      cloudSaving = false;
+      if(id!==cloudProjectId) return;
+      ui.saveStatus = 'error';
+      refreshSaveStatus();
+      cloudSaveTimer = setTimeout(cloudSaveNow, ms);
+    };
+    /* アプリの切り替えなどで通信が宙に浮くと応答が返らないことがある。待ち続けて以後の保存が止まらないようにする */
+    var watchdog = setTimeout(function(){
+      if(token!==cloudSaveToken) return;
+      cloudSaveToken++;
+      retry(500);
+    }, 15000);
+    /* 保存直前にrev（旧方式はupdatedAt）を確かめ、他の人の保存を上書きしないようにする（楽観的ロック） */
     cfDb.runTransaction(function(tx){
+      remote = null; claimed = false;
       return tx.get(ref).then(function(snap){
         var d = snap.data() || {};
+        if(legacy){
+          if('ownerUid' in d){ claimed = true; return; }
+          if(tsKey(d.updatedAt)!==tsKey(baseAt)){ remote = d; return; }
+          tx.set(ref, { state: payload, updatedAt: at });
+          return;
+        }
         if((d.rev||0)!==base){ remote = d; return; }
         tx.update(ref, {
           state: payload, title: payload.title || '', rev: base + 1,
@@ -1278,26 +1437,43 @@
         });
       });
     }).then(function(){
+      clearTimeout(watchdog);
+      if(token!==cloudSaveToken) return;
       cloudSaving = false;
       if(id!==cloudProjectId) return;
+      if(claimed){ loadCloudProject(false); return; } /* 編集中に誰かがアカウントに取り込んだ */
       if(remote){
-        ui.syncConflict = { state: remote.state, rev: remote.rev||0, by: (remote.updatedBy && remote.updatedBy.name) || '他のメンバー' };
+        /* 応答が届かなかった自分自身の保存なら、それを土台にして保存し直す */
+        var mine = legacy ? myLegacyAts.indexOf(tsKey(remote.updatedAt))>=0 : remote.updatedSession===SESSION_ID;
+        if(mine){
+          cloudBaseRev = remote.rev || 0; cloudBaseAt = remote.updatedAt || null;
+          cloudSaveNow();
+          return;
+        }
+        ui.syncConflict = { state: remote.state, rev: remote.rev||0, at: remote.updatedAt || null, by: (remote.updatedBy && remote.updatedBy.name) || '他のメンバー' };
         ui.saveStatus = 'idle';
         requestRender();
         return;
       }
-      if(base + 1 > cloudBaseRev) cloudBaseRev = base + 1;
-      if(dirtySeq===seq) ui.dirty = false; else scheduleCloudSave();
-      ui.saveStatus = 'saved';
+      if(legacy){
+        cloudBaseAt = at;
+        upsertProjectListEntry(id, payload.title);
+      } else if(base + 1 > cloudBaseRev) cloudBaseRev = base + 1;
+      if(dirtySeq===seq){ ui.dirty = false; ui.saveStatus = 'saved'; removeDraft(id); }
+      else { ui.saveStatus = 'idle'; scheduleCloudSave(); }
       refreshSaveStatus();
     }).catch(function(err){
-      cloudSaving = false;
-      if(id!==cloudProjectId) return;
-      ui.saveStatus = 'error';
-      refreshSaveStatus();
-      if(err && err.code==='permission-denied'){ applyCloudAccess(); requestRender(); return; }
+      clearTimeout(watchdog);
+      if(token!==cloudSaveToken) return;
+      if(id===cloudProjectId && err && err.code==='permission-denied'){
+        cloudSaving = false;
+        ui.saveStatus = 'error';
+        refreshSaveStatus();
+        applyCloudAccess(); requestRender();
+        return;
+      }
       /* 電波が悪いときなどは少し待って再試行する */
-      cloudSaveTimer = setTimeout(cloudSaveNow, 5000);
+      retry(5000);
     });
   }
 
@@ -1351,6 +1527,7 @@
   }
 
   function detachCloud(){
+    if(ui && ui.dirty && state.hasProject) saveLocalNow(); /* 同期前の編集があれば下書きに残してから離れる */
     if(cloudUnsub){ cloudUnsub(); cloudUnsub=null; }
     stopPresence(false);
     if(cloudSaveTimer){ clearTimeout(cloudSaveTimer); cloudSaveTimer=null; }
@@ -1359,7 +1536,8 @@
   function resetCloudContext(){
     if(cloudProjectId) stopPresence(true);
     detachCloud();
-    cloudProjectId = null; cloudMeta = null; cloudBaseRev = 0;
+    cloudProjectId = null; cloudMeta = null; cloudBaseRev = 0; cloudBaseAt = null;
+    ui.draftPrompt = null;
     ui.isReadOnly = false;
     try{ history.replaceState(null, '', window.location.pathname); }catch(e){}
   }
@@ -1415,8 +1593,10 @@
   function leaveProject(){
     if(!confirm('このプロジェクトから抜けますか？\n抜けると、もう一度招待されるまで開けなくなります（リンク共有されている場合を除く）。')) return;
     cfDb.collection('projects').doc(cloudProjectId).update(withoutMember(currentUser.uid)).then(function(){
-      removeProjectListEntry(cloudProjectId);
+      var id = cloudProjectId;
+      removeProjectListEntry(id);
       resetCloudContext();
+      removeDraft(id);
       ui.shareOpen = false; ui.cloudLists = null; ui.screen = 'home';
       render();
       showToast('プロジェクトから抜けました');
@@ -1429,6 +1609,7 @@
     cfDb.collection('projects').doc(id).delete().then(function(){
       removeProjectListEntry(id);
       resetCloudContext();
+      removeDraft(id);
       ui.shareOpen = false; ui.cloudLists = null; ui.screen = 'home';
       render();
       showToast('プロジェクトを削除しました');
@@ -1459,7 +1640,7 @@
     tutorial:null,
     shareViewOpen:false, shareViewUrl:'', shareViewAudioStripped:false, shareViewLoading:false,
     shareOpen:false, accountMenuOpen:false, cloudLists:null, cloudListsLoading:false, cloudError:null,
-    syncConflict:null, presence:[], multiSelect:false
+    syncConflict:null, draftPrompt:null, presence:[], multiSelect:false
   };
 
   var TUTORIAL_STEPS = [
@@ -1744,7 +1925,13 @@
     render();
     if(sc && sc.startSec!=null) updateTimelineUI(sc.startSec, playbackDuration());
   }
-  function markDirty(){ ui.dirty = true; dirtySeq++; scheduleCloudSave(); }
+  function markDirty(){
+    ui.dirty = true; dirtySeq++;
+    if(ui.saveStatus==='saved') ui.saveStatus = 'idle'; /* 保存後の編集で「保存済み」と出し続けない */
+    scheduleLocalSave();
+    scheduleCloudSave();
+    refreshSaveStatus();
+  }
   function fmtTime(iso){
     if(!iso) return '未保存';
     try{
@@ -2275,7 +2462,8 @@
       (ui.shareViewOpen ? renderShareViewModal() : '') +
       (ui.shareOpen ? renderShareModal() : '') +
       (ui.noteOpen ? renderNoteOverlay() : '') +
-      (ui.present ? renderPresentOverlay() : '');
+      (ui.present ? renderPresentOverlay() : '') +
+      (ui.draftPrompt ? renderDraftPrompt() : '');
 
     wireEvents();
     wireCloudUiEvents();
@@ -2340,6 +2528,9 @@
     ui.boardPopover = null; render();
   });
 
+  function saveStatusIsError(){
+    return ui.saveStatus==='error' || ui.saveStatus==='toolarge' || localSaveWarn==='failed';
+  }
   function saveStatusText(){
     if(ui.isReadOnly) return '閲覧専用';
     if(isSharedProject()){
@@ -2359,12 +2550,22 @@
     }
     if(cfDb){
       if(ui.saveStatus==='saving') return 'クラウドに保存中…';
-      if(ui.saveStatus==='saved') return cloudProjectId ? 'クラウドに保存済み・共有リンク有効' : 'この端末に保存済み';
+      if(cloudProjectId){
+        if(ui.syncConflict) return '同時編集の確認待ち';
+        if(ui.saveStatus==='error') return 'クラウドに保存できていません（自動で再試行します）';
+        if(ui.saveStatus==='toolarge') return '音声ファイルが大きすぎてクラウドに保存できません（YouTube推奨）';
+        return ui.dirty ? '未保存の変更があります' : 'クラウドに保存済み・共有リンク有効';
+      }
+      if(localSaveWarn==='failed') return 'この端末に保存できていません';
+      if(localSaveWarn==='audio') return '音声以外をこの端末に保存済み（音声ファイルが大きすぎます）';
+      if(localSavedSeq!==dirtySeq) return 'この端末に保存中…';
       if(ui.saveStatus==='error') return 'クラウド保存に失敗（この端末には保存済み）';
       if(ui.saveStatus==='toolarge') return '音声ファイルが大きすぎて共有できません（YouTube推奨・この端末には保存済み）';
-      return ui.dirty ? '未保存の変更があります' : (cloudProjectId ? 'クラウドに保存済み' : 'この端末に保存済み');
+      return 'この端末に保存済み';
     }
-    return ui.dirty ? 'この端末に自動保存中…' : 'この端末に保存済み';
+    if(localSaveWarn==='failed') return 'この端末に保存できていません';
+    if(localSaveWarn==='audio') return '音声以外をこの端末に保存済み（音声ファイルが大きすぎます）';
+    return localSavedSeq!==dirtySeq ? 'この端末に自動保存中…' : 'この端末に保存済み';
   }
 
   /* ---------------- Home screen ---------------- */
@@ -2673,7 +2874,7 @@
       '<div class="brand-mini" id="brandHome"><span>Cheer<em>Flow</em></span></div>' +
       '<input class="title-input" id="titleInput" value="'+escapeHtml(state.title)+'" aria-label="ルーティン名">' +
       '<div class="header-spacer"></div>' +
-      '<span class="save-status'+(ui.saveStatus==='error'?' err':'')+'">'+saveStatusText()+'</span>' +
+      '<span class="save-status'+(saveStatusIsError()?' err':'')+'">'+saveStatusText()+'</span>' +
       '<button class="btn small ghost" id="prevSceneBtn" title="前のシーン" '+(curIdx<=0?'disabled':'')+'>◀ 前のシーン</button>' +
       '<button class="btn small ghost" id="nextSceneBtn" title="次のシーン" '+(curIdx<0||curIdx>=state.scenes.length-1?'disabled':'')+'>次のシーン ▶</button>' +
       '<button class="btn small ghost icon" id="undoBtn" title="元に戻す" '+(ui.undoStack.length?'':'disabled')+'>戻る</button>' +
@@ -2711,6 +2912,20 @@
   }
 
   /* ---------------- 共有・共同編集まわりの画面 ---------------- */
+  function renderDraftPrompt(){
+    var p = ui.draftPrompt;
+    return '<div class="modal-backdrop" style="z-index:400;">' +
+      '<div class="modal-box" role="dialog" aria-label="編集の続きの復元">' +
+        '<h2>編集の続きが残っています</h2>' +
+        '<p>前回、クラウドに同期される前にアプリが閉じられたか、再読み込みされました。この端末に残っている編集（'+escapeHtml(new Date(p.draft.at).toLocaleString('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}))+'）を復元しますか？</p>' +
+        (p.newer ? '<p class="empty-hint" style="color:var(--danger);">その後、クラウド側にも変更が保存されています。復元すると、その変更はこの端末の内容で置き換わります（「元に戻す」でクラウド版に戻せます）。</p>' : '') +
+        '<div class="modal-actions">' +
+          '<button class="btn" data-act="draft-discard">クラウドの内容を使う</button>' +
+          '<button class="btn primary" data-act="draft-restore">編集の続きを復元</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  }
   function renderEditorBanners(){
     var out = [];
     if(ui.syncConflict){
@@ -2877,6 +3092,8 @@
     onAll('[data-act="join-invite"]','click', function(){ joinProject('invite', cloudProjectId).then(function(){ showToast('参加しました'); }, function(){}); });
     onAll('[data-act="join-link"]','click', function(){ joinProject('link', cloudProjectId).then(function(){ showToast('マイプロジェクトに追加しました'); }, function(){}); });
     onAll('[data-act="conflict-remote"]','click', function(){ resolveSyncConflict(true); });
+    onAll('[data-act="draft-restore"]','click', function(){ resolveDraft(true); });
+    onAll('[data-act="draft-discard"]','click', function(){ resolveDraft(false); });
     onAll('[data-act="conflict-mine"]','click', function(){ resolveSyncConflict(false); });
     on('linkRoleSelect','change', function(){ updateSharing({ linkRole:this.value }, 'リンクの設定を変更しました'); });
     onAll('[data-act="share-invite"]','click', function(){
@@ -3405,6 +3622,7 @@
     '</div>';
   }
   function printNote(){
+    flushEdits();
     var rows = state.scenes.map(function(sc, i){
       var cn = sc.countNotes || {};
       var sect = SECTION_DEFS[sc.section] || SECTION_DEFS.transition;
@@ -3487,6 +3705,16 @@
       saveViaDownloads((sc.name||'scene')+'.png', blob);
     }).catch(function(){ alert('PNGの生成に失敗しました。'); });
   }
+  var CONTACT_MAX_PIXELS = 16000000; /* iPadのSafariが扱えるcanvasの上限(約1677万画素)に収める */
+  function drawSvgTo(ctx, svgString, x, y, w, h){
+    return new Promise(function(resolve, reject){
+      var url = URL.createObjectURL(new Blob([svgString], {type:'image/svg+xml;charset=utf-8'}));
+      var img = new Image();
+      img.onload = function(){ ctx.drawImage(img, x, y, w, h); URL.revokeObjectURL(url); resolve(); };
+      img.onerror = function(e){ URL.revokeObjectURL(url); reject(e); };
+      img.src = url;
+    });
+  }
   function exportContactSheet(scenes, filename){
     var cols = Math.ceil(Math.sqrt(scenes.length));
     var rows = Math.ceil(scenes.length/cols);
@@ -3494,29 +3722,38 @@
     var cellImgH = Math.round(cw*VB_H/VB_W);
     var ch = cellImgH + labelH;
     var pitchW = cw + gap, pitchH = ch + gap;
-    var promises = scenes.map(function(sc){ return svgToPngBlob(standaloneSvg(sc), VB_W*EXPORT_SCALE, VB_H*EXPORT_SCALE); });
-    Promise.all(promises).then(function(blobs){
+    var w = cols*pitchW + gap, h = rows*pitchH + gap;
+    var scale = Math.min(1, Math.sqrt(CONTACT_MAX_PIXELS/(w*h)));
+    /* 画像の生成や、そのあとのアプリ切り替えで画面が破棄されても困らないよう、同期を待ってから始める */
+    settleEdits(3000).then(function(){
       var canvas = document.createElement('canvas');
-      canvas.width = cols*pitchW + gap; canvas.height = rows*pitchH + gap;
+      canvas.width = Math.floor(w*scale); canvas.height = Math.floor(h*scale);
       var ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,canvas.width,canvas.height);
-      var loaded = blobs.map(function(b){ return new Promise(function(res){
-        var img = new Image();
-        img.onload = function(){ res(img); };
-        img.src = URL.createObjectURL(b);
-      }); });
-      Promise.all(loaded).then(function(imgs){
-        imgs.forEach(function(img, i){
-          var r = Math.floor(i/cols), c = i%cols;
-          var x = gap + c*pitchW, y = gap + r*pitchH;
+      ctx.scale(scale, scale);
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,w,h);
+      /* シーンごとの大きな画像は作らず、1シーンずつ直接描き込む（iPadでメモリ不足にならないように） */
+      var chain = Promise.resolve();
+      scenes.forEach(function(sc, i){
+        var r = Math.floor(i/cols), c = i%cols;
+        var x = gap + c*pitchW, y = gap + r*pitchH;
+        chain = chain.then(function(){
           ctx.strokeStyle = '#dddddd'; ctx.strokeRect(x, y, cw, cellImgH);
-          ctx.drawImage(img, x, y, cw, cellImgH);
+          return drawSvgTo(ctx, standaloneSvg(sc), x, y, cw, cellImgH);
+        }).then(function(){
           ctx.fillStyle = '#333'; ctx.font = '18px sans-serif';
-          ctx.fillText((i+1)+'. '+(scenes[i].name||'無題'), x+4, y+cellImgH+24);
+          ctx.fillText((i+1)+'. '+(sc.name||'無題'), x+4, y+cellImgH+24);
         });
-        canvas.toBlob(function(blob){ saveViaDownloads(filename, blob); }, 'image/png');
       });
-    }).catch(function(){ alert('コンタクトシートの生成に失敗しました。'); });
+      return chain.then(function(){
+        return new Promise(function(resolve, reject){
+          canvas.toBlob(function(blob){
+            canvas.width = canvas.height = 0;
+            blob ? resolve(blob) : reject(new Error('toBlob failed'));
+          }, 'image/png');
+        });
+      });
+    }).then(function(blob){ saveViaDownloads(filename, blob); })
+      .catch(function(){ alert('コンタクトシートの生成に失敗しました。'); });
   }
   function exportContactSheetPng(){ exportContactSheet(state.scenes, 'contact-sheet.png'); }
   function openContactSheetPicker(){
@@ -3875,6 +4112,7 @@
           return;
         }
         ui.exportMenuOpen=false;
+        flushEdits(); /* 書き出し後にメールなど別アプリへ移ることが多いので、先に保存しておく */
         if(act==='exp-pdf') exportPdfAllScenes();
         else if(act==='exp-png-current') exportCurrentPng();
         else if(act==='exp-png-contact') exportContactSheetPng();
@@ -4831,38 +5069,17 @@
       }, function(){ ui.saveStatus='unavailable'; render(); });
       return;
     }
-    try{
-      localStorage.setItem(LS_KEY, JSON.stringify(state));
-      localStorage.setItem(LAST_CLOUD_KEY, cloudProjectId || '');
-    }catch(e){}
-    if(!cfDb){ ui.dirty=false; render(); return; }
-    /* アカウントのプロジェクトは自動同期。ボタンからは今すぐ同期するだけ */
-    if(isSharedProject()){ cloudSaveNow(); return; }
+    var localOk = saveLocalNow();
+    if(!cfDb){ if(localOk) ui.dirty=false; render(); return; }
     if(!cloudProjectId){
       /* 新しいクラウドプロジェクトはログインしたアカウントのものとして作る（旧方式の作成はルールで禁止） */
       if(currentUser){ saveLocalProjectToAccount(); return; }
-      ui.dirty=false; ui.saveStatus='saved'; render();
+      if(localOk){ ui.dirty=false; ui.saveStatus='saved'; }
+      render();
       return;
     }
-    /* ここから下は旧方式（リンクを知っていれば誰でも編集可）のプロジェクトへの上書き保存 */
-    state.updatedAt = new Date().toISOString();
-    var payload;
-    try{ payload = JSON.parse(JSON.stringify(state)); }catch(e){ payload = null; }
-    if(!payload || new Blob([JSON.stringify(payload)]).size > 900000){
-      ui.dirty=false; ui.saveStatus='toolarge'; render();
-      return;
-    }
-    ui.saveStatus='saving'; render();
-    var docId = cloudProjectId;
-    cfDb.collection('projects').doc(docId).set({
-      state: payload,
-      updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-    }).then(function(){
-      upsertProjectListEntry(docId, state.title);
-      ui.dirty=false; ui.saveStatus='saved'; render();
-    }).catch(function(){
-      ui.dirty=false; ui.saveStatus='error'; render();
-    });
+    /* クラウドのプロジェクトは自動保存。ボタンからは今すぐ保存するだけ */
+    cloudSaveNow();
   }
 
   function applyLoadedState(s){
